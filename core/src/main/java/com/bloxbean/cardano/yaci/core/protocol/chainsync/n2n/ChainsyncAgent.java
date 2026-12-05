@@ -195,7 +195,8 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
             this.requestedPoint = new Point(absoluteSlot, rollForward.getByronEbHead().getBlockHash());
         }
 
-        if (counter++ % 100 == 0 || (tip.getPoint().getSlot() - currentPoint.getSlot()) < 10) {
+        if (counter++ % 100 == 0 || (tip != null && currentPoint != null
+                && (tip.getPoint().getSlot() - currentPoint.getSlot()) < 10)) {
 
             if (log.isDebugEnabled()) {
                 log.debug("**********************************************************");
@@ -248,6 +249,8 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
         this.currenState = Idle;
         this.counter = 0;
         this.requestedPoint = null;
+        // A new connection has no intersection yet: find it again from currentPoint (or knownPoints), bloxbean/yaci#265
+        this.intersact = null;
     }
 
     public void reset(Point point) {
