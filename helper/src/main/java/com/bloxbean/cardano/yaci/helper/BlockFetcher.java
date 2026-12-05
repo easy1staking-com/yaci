@@ -1,10 +1,24 @@
 package com.bloxbean.cardano.yaci.helper;
 
+import com.bloxbean.cardano.yaci.core.common.GenesisConfig;
+import com.bloxbean.cardano.yaci.core.config.YaciConfig;
 import com.bloxbean.cardano.yaci.core.model.Block;
+import com.bloxbean.cardano.yaci.core.model.Era;
+import com.bloxbean.cardano.yaci.core.model.byron.ByronEbBlock;
+import com.bloxbean.cardano.yaci.core.model.byron.ByronEbHead;
+import com.bloxbean.cardano.yaci.core.model.byron.ByronMainBlock;
+import com.bloxbean.cardano.yaci.core.model.byron.ByronBlockHead;
+import com.bloxbean.cardano.yaci.core.model.BlockHeader;
+import com.bloxbean.cardano.yaci.core.exception.BlockParseRuntimeException;
+import com.bloxbean.cardano.yaci.core.protocol.State;
 import com.bloxbean.cardano.yaci.core.network.TCPNodeClient;
 import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgent;
 import com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchAgentListener;
 import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point;
+import com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Tip;
+import com.bloxbean.cardano.yaci.core.protocol.chainsync.n2n.ChainSyncAgentListener;
+import com.bloxbean.cardano.yaci.core.protocol.chainsync.n2n.ChainSyncState;
+import com.bloxbean.cardano.yaci.core.protocol.chainsync.n2n.ChainsyncAgent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgent;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.HandshakeAgentListener;
 import com.bloxbean.cardano.yaci.core.protocol.handshake.messages.VersionTable;
@@ -13,6 +27,8 @@ import com.bloxbean.cardano.yaci.core.protocol.keepalive.KeepAliveAgent;
 import com.bloxbean.cardano.yaci.helper.api.Fetcher;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.Consumer;
 
 /**
@@ -26,6 +42,14 @@ import java.util.function.Consumer;
  * <br>
  * <b>Note:</b> This fetcher can only return Shelley / Post-Shelley era blocks for now
  * <p></p>
+ * <p>
+ * Some nodes refuse a large range (Amaru serves at most 1000 blocks per request, Dingo max(5000, 3k)). In the default
+ * "auto" mode, if the node answers NoBlocks to the whole range, the fetcher reads the headers with ChainSync and fetches
+ * the range again in windows of at most {@link YaciConfig#getMaxBlocksPerRange()} blocks. Listeners still see one
+ * batchStarted and one batchDone per {@link #fetch(Point, Point)}. See {@link YaciConfig#getBlockFetchRangeMode()}.
+ * Header reading is sequential on this line (one round trip per block), so windowed mode suits a node on the same
+ * host or LAN.
+ * </p>
  * <p>
  * Example: Fetch block from point-1 to point-2 and receive blocks in a {@link Consumer} function
  * </p>
@@ -53,7 +77,23 @@ public class BlockFetcher implements Fetcher<Block> {
     private HandshakeAgent handshakeAgent;
     private KeepAliveAgent keepAliveAgent;
     private BlockfetchAgent blockfetchAgent;
+    private ChainsyncAgent chainsyncAgent;
     private TCPNodeClient n2nClient;
+
+    /** Listeners of the caller. LIFO, as on an Agent: the last one added runs first. */
+    private final List<BlockfetchAgentListener> listeners = new ArrayList<>();
+    private WindowedRangeFetch windowedFetch;
+    /** The single RequestRange of an "auto" fetch, until the node starts a batch or refuses it. */
+    private volatile boolean probeActive;
+    private Point probeFrom;
+    private Point probeTo;
+    private boolean switchedFromProbe;
+    /** True once windowed mode worked on this connection after a refused range: later fetches skip the probe. */
+    private volatile boolean windowedSticky;
+    /** A FindIntersect to send when ChainSync next has agency. */
+    private Point pendingIntersect;
+    /** The last header read, confirmed to the ChainSync agent when the next one arrives. */
+    private Point lastHeaderRead;
 
     private int lastKeepAliveResponseCookie = 0;
     private long lastKeepAliveResponseTime = 0;
@@ -85,15 +125,29 @@ public class BlockFetcher implements Fetcher<Block> {
         handshakeAgent = new HandshakeAgent(versionTable);
         keepAliveAgent = new KeepAliveAgent();
         blockfetchAgent = new BlockfetchAgent();
-        n2nClient = new TCPNodeClient(host, port, handshakeAgent, keepAliveAgent, blockfetchAgent);
+        chainsyncAgent = new ChainsyncAgent(new Point[0]); // idle unless a range is fetched in windows
+        n2nClient = new TCPNodeClient(host, port, handshakeAgent, keepAliveAgent, blockfetchAgent, chainsyncAgent);
+        windowedFetch = new WindowedRangeFetch(new AgentPort(), new ListenerSink(),
+                YaciConfig.INSTANCE.getMaxBlocksPerRange());
 
         handshakeAgent.addListener(new HandshakeAgentListener() {
             @Override
             public void handshakeOk() {
-                blockfetchAgent.sendNextMessage();
+                if (windowedFetch.isActive()) {
+                    // Requests in flight died with the old connection: resume after the last block delivered
+                    blockfetchAgent.resetPoints(null, null);
+                    pendingIntersect = null;
+                    lastHeaderRead = null;
+                    windowedFetch.onReconnected();
+                } else {
+                    blockfetchAgent.sendNextMessage();
+                }
                 keepAliveAgent.sendKeepAlive(1234);
             }
         });
+
+        blockfetchAgent.addListener(new BlockfetchDispatcher());
+        chainsyncAgent.addListener(new HeaderListener());
 
         keepAliveAgent.addListener(response -> {
             lastKeepAliveResponseCookie = response.getCookie();
@@ -107,7 +161,7 @@ public class BlockFetcher implements Fetcher<Block> {
      * @param receiver Consumer function to receive {@link Block}
      */
     public void start(Consumer<Block> receiver) {
-        blockfetchAgent.addListener(new BlockfetchAgentListener() {
+        addListenerInternal(new BlockfetchAgentListener() {
             @Override
             public void blockFound(Block block) {
                 if (receiver != null)
@@ -126,14 +180,28 @@ public class BlockFetcher implements Fetcher<Block> {
      * @param to End point
      */
     public void fetch(Point from, Point to) {
-        if (!n2nClient.isRunning())
+        if (!isRunning())
             throw new IllegalStateException("fetch() should be called after start()");
 
-        blockfetchAgent.resetPoints(from, to);
-        if (!blockfetchAgent.isDone())
-            blockfetchAgent.sendNextMessage();
-        else
+        if (blockfetchAgent.isDone()) {
             log.warn("Agent status is Done. Can't reschedule new points.");
+            return;
+        }
+
+        String mode = YaciConfig.INSTANCE.getBlockFetchRangeMode();
+        if ("windowed".equalsIgnoreCase(mode) || (windowedSticky && !"single".equalsIgnoreCase(mode))) {
+            probeActive = false;
+            switchedFromProbe = false;
+            blockfetchAgent.resetPoints(null, null);
+            windowedFetch.start(from, to, 0);
+            return;
+        }
+
+        probeActive = !"single".equalsIgnoreCase(mode);
+        probeFrom = from;
+        probeTo = to;
+        blockfetchAgent.resetPoints(from, to);
+        blockfetchAgent.sendNextMessage();
     }
 
     /**
@@ -145,7 +213,15 @@ public class BlockFetcher implements Fetcher<Block> {
             throw new IllegalStateException("Listener can be added only before start() call");
 
         if (listener != null)
-            blockfetchAgent.addListener(listener);
+            addListenerInternal(listener);
+    }
+
+    private synchronized void addListenerInternal(BlockfetchAgentListener listener) {
+        listeners.add(0, listener);
+    }
+
+    private synchronized List<BlockfetchAgentListener> listeners() {
+        return new ArrayList<>(listeners);
     }
 
     /**
@@ -162,6 +238,8 @@ public class BlockFetcher implements Fetcher<Block> {
      */
     @Override
     public void shutdown() {
+        windowedFetch.stop();
+        probeActive = false;
         n2nClient.shutdown();
     }
 
@@ -186,4 +264,210 @@ public class BlockFetcher implements Fetcher<Block> {
         return lastKeepAliveResponseTime;
     }
 
+
+    private static Point pointOf(BlockHeader header) {
+        return new Point(header.getHeaderBody().getSlot(), header.getHeaderBody().getBlockHash());
+    }
+
+    private static Point pointOf(ByronBlockHead head) {
+        long slot = GenesisConfig.getInstance().absoluteSlot(Era.Byron,
+                head.getConsensusData().getSlotId().getEpoch(), head.getConsensusData().getSlotId().getSlot());
+        return new Point(slot, head.getBlockHash());
+    }
+
+    private static Point pointOf(ByronEbHead head) {
+        long slot = GenesisConfig.getInstance().absoluteSlot(Era.Byron, head.getConsensusData().getEpoch(), 0);
+        return new Point(slot, head.getBlockHash());
+    }
+
+    /** The node refused the single RequestRange of an "auto" fetch: fetch the same range in windows. */
+    private void switchToWindows() {
+        probeActive = false;
+        switchedFromProbe = true;
+        log.warn("The node refused the range {} to {} (NoBlocks). Fetching it in windows of at most {} blocks",
+                probeFrom, probeTo, YaciConfig.INSTANCE.getMaxBlocksPerRange());
+        blockfetchAgent.resetPoints(null, null);
+        windowedFetch.start(probeFrom, probeTo, 1);
+    }
+
+    /** Receives every BlockFetch event and decides what the caller's listeners see. */
+    private class BlockfetchDispatcher implements BlockfetchAgentListener {
+        @Override
+        public void batchStarted() {
+            if (windowedFetch.isActive()) {
+                windowedFetch.onBatchStarted();
+                return;
+            }
+            probeActive = false;
+            listeners().forEach(BlockfetchAgentListener::batchStarted);
+        }
+
+        @Override
+        public void batchDone() {
+            if (windowedFetch.isActive())
+                return; // the window's end is handled in readyForNextBatch
+            listeners().forEach(BlockfetchAgentListener::batchDone);
+        }
+
+        @Override
+        public void readyForNextBatch() {
+            if (windowedFetch.isActive()) {
+                windowedFetch.onBatchDone();
+                return;
+            }
+            listeners().forEach(BlockfetchAgentListener::readyForNextBatch);
+        }
+
+        @Override
+        public void blockFound(Block block) {
+            listeners().forEach(l -> l.blockFound(block));
+            if (windowedFetch.isActive())
+                windowedFetch.onBlock(pointOf(block.getHeader()));
+        }
+
+        @Override
+        public void byronBlockFound(ByronMainBlock byronBlock) {
+            listeners().forEach(l -> l.byronBlockFound(byronBlock));
+            if (windowedFetch.isActive())
+                windowedFetch.onBlock(pointOf(byronBlock.getHeader()));
+        }
+
+        @Override
+        public void byronEbBlockFound(ByronEbBlock byronEbBlock) {
+            listeners().forEach(l -> l.byronEbBlockFound(byronEbBlock));
+            if (windowedFetch.isActive())
+                windowedFetch.onBlock(pointOf(byronEbBlock.getHeader()));
+        }
+
+        @Override
+        public void noBlockFound(Point from, Point to) {
+            if (windowedFetch.isActive()) {
+                windowedFetch.onNoBlocks();
+                return;
+            }
+            if (probeActive) {
+                switchToWindows();
+                return;
+            }
+            listeners().forEach(l -> l.noBlockFound(from, to));
+        }
+
+        @Override
+        public void onParsingError(BlockParseRuntimeException e) {
+            listeners().forEach(l -> l.onParsingError(e));
+        }
+
+        @Override
+        public void onStateUpdate(State oldState, State newState) {
+            listeners().forEach(l -> l.onStateUpdate(oldState, newState));
+        }
+
+        @Override
+        public void onDisconnect() {
+            listeners().forEach(BlockfetchAgentListener::onDisconnect);
+        }
+    }
+
+    /** Feeds ChainSync headers to the windowed fetch. */
+    private class HeaderListener implements ChainSyncAgentListener {
+        @Override
+        public void intersactFound(Tip tip, Point point) {
+            lastHeaderRead = null;
+            windowedFetch.onIntersectFound();
+        }
+
+        @Override
+        public void intersactNotFound(Tip tip) {
+            windowedFetch.onIntersectNotFound();
+        }
+
+        @Override
+        public void rollforward(Tip tip, BlockHeader blockHeader) {
+            onHeader(pointOf(blockHeader));
+        }
+
+        @Override
+        public void rollforwardByronEra(Tip tip, ByronBlockHead byronBlockHead) {
+            onHeader(pointOf(byronBlockHead));
+        }
+
+        @Override
+        public void rollforwardByronEra(Tip tip, ByronEbHead byronEbHead) {
+            onHeader(pointOf(byronEbHead));
+        }
+
+        private void onHeader(Point point) {
+            // Keep the agent's current point moving, so it never stays null (it is read on each RollForward)
+            if (lastHeaderRead != null)
+                chainsyncAgent.confirmBlock(lastHeaderRead);
+            lastHeaderRead = point;
+            windowedFetch.onHeader(point);
+        }
+
+        @Override
+        public void rollbackward(Tip tip, Point toPoint) {
+            lastHeaderRead = null;
+            windowedFetch.onRollback(toPoint);
+        }
+
+        @Override
+        public void onStateUpdate(State oldState, State newState) {
+            if (oldState == ChainSyncState.CanAwait && newState == ChainSyncState.MustReply)
+                windowedFetch.onAwaitReply();
+
+            if (newState.hasAgency() && pendingIntersect != null) {
+                Point point = pendingIntersect;
+                pendingIntersect = null;
+                chainsyncAgent.reset(point);
+                chainsyncAgent.sendNextMessage();
+            }
+        }
+    }
+
+    /** Sends the windowed fetch's requests through the agents. */
+    private class AgentPort implements WindowedRangeFetch.Port {
+        @Override
+        public void findIntersect(Point point) {
+            if (chainsyncAgent.hasAgency()) {
+                pendingIntersect = null;
+                chainsyncAgent.reset(point);
+                chainsyncAgent.sendNextMessage();
+            } else {
+                pendingIntersect = point; // sent when the outstanding ChainSync answer arrives
+            }
+        }
+
+        @Override
+        public void requestNextHeader() {
+            chainsyncAgent.sendNextMessage();
+        }
+
+        @Override
+        public void requestRange(Point from, Point to) {
+            blockfetchAgent.resetPoints(from, to);
+            blockfetchAgent.sendNextMessage();
+        }
+    }
+
+    /** What the caller's listeners see of a windowed fetch: one range. */
+    private class ListenerSink implements WindowedRangeFetch.Sink {
+        @Override
+        public void batchStarted() {
+            if (switchedFromProbe)
+                windowedSticky = true;
+            listeners().forEach(BlockfetchAgentListener::batchStarted);
+        }
+
+        @Override
+        public void batchDone() {
+            listeners().forEach(BlockfetchAgentListener::batchDone);
+            listeners().forEach(BlockfetchAgentListener::readyForNextBatch);
+        }
+
+        @Override
+        public void noBlockFound(Point from, Point to) {
+            blockfetchAgent.resetPoints(null, null);
+            listeners().forEach(l -> l.noBlockFound(from, to));
+        }
+    }
 }
