@@ -227,6 +227,90 @@ class BlockFetcherWindowedTest {
         assertThat(sent()).contains(range(p(1), p(3)));
     }
 
+    /** Reach windowed mode on headers p(1)..: probe refused, intersection found, echo rollback answered. */
+    private void intoWindowedMode(Point from, Point to) throws Exception {
+        fetcher.fetch(from, to);
+        blockfetchAgent.receiveResponse(new NoBlocks());
+        chainsyncAgent.receiveResponse(new IntersectFound(from, TIP));
+        chainsyncAgent.receiveResponse(new Rollbackward(from, TIP));
+        sent();
+    }
+
+    @Test
+    void rollbackToTheLastHeaderRead_continuesWithRequestNext_andCompletes() throws Exception {
+        YaciConfig.INSTANCE.setMaxBlocksPerRange(10);
+        newFetcher("auto");
+        intoWindowedMode(p(1), p(6));
+
+        chainsyncAgent.receiveResponse(header(2));
+        chainsyncAgent.receiveResponse(header(3));
+        chainsyncAgent.receiveResponse(header(4));
+        sent();
+
+        chainsyncAgent.receiveResponse(new Rollbackward(p(4), TIP)); // node rolls back to the client's own point
+        assertThat(sent()).containsExactly(requestNext());
+
+        chainsyncAgent.receiveResponse(header(5));
+        chainsyncAgent.receiveResponse(header(6)); // `to`
+        assertThat(sent()).containsExactly(requestNext(), range(p(1), p(6)));
+
+        blockfetchAgent.receiveResponse(new StartBatch());
+        blockfetchAgent.receiveResponse(new BatchDone());
+        assertThat(events).containsExactly("batchStarted", "batchDone");
+    }
+
+    @Test
+    void chainSyncWaitingAtTip_nextFetchSendsFindIntersectWhenTheNodeAnswers() throws Exception {
+        YaciConfig.INSTANCE.setMaxBlocksPerRange(10);
+        newFetcher("windowed");
+        fetcher.fetch(p(1), new Point(10_000, "ee".repeat(32))); // `to` beyond the tip
+        chainsyncAgent.receiveResponse(new IntersectFound(p(1), TIP));
+        chainsyncAgent.receiveResponse(new Rollbackward(p(1), TIP));
+        chainsyncAgent.receiveResponse(header(2));
+        chainsyncAgent.receiveResponse(new com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.AwaitReply());
+        assertThat(sent()).contains(range(p(1), p(2)));
+        blockfetchAgent.receiveResponse(new StartBatch());
+        blockfetchAgent.receiveResponse(new BatchDone());
+        assertThat(events).containsExactly("batchStarted", "batchDone");
+
+        // ChainSync is in MustReply: a new fetch must wait, then intersect as soon as the node answers
+        events.clear();
+        fetcher.fetch(p(2), p(3));
+        assertThat(sent()).isEmpty();
+        chainsyncAgent.receiveResponse(header(3)); // the node's next block ends the wait
+        assertThat(sent()).containsExactly(findIntersect(p(2)));
+    }
+
+    @Test
+    void genuineNoBlocks_thatEndsEarly_doesNotMakeWindowedModeSticky() throws Exception {
+        YaciConfig.INSTANCE.setMaxBlocksPerRange(10);
+        newFetcher("auto");
+        Point orphan = new Point(25, "ee".repeat(32)); // between p(2) and p(3): not on the node's chain
+        intoWindowedMode(p(1), orphan);
+        chainsyncAgent.receiveResponse(header(2));
+        chainsyncAgent.receiveResponse(header(3)); // past `to`: range ends at p(2)
+        assertThat(sent()).contains(range(p(1), p(2)));
+        blockfetchAgent.receiveResponse(new StartBatch());
+        blockfetchAgent.receiveResponse(new BatchDone());
+        assertThat(events).containsExactly("batchStarted", "batchDone");
+
+        fetcher.fetch(p(3), p(5));
+        assertThat(sent()).containsExactly(range(p(3), p(5))); // single RequestRange again, not ChainSync
+    }
+
+    @Test
+    void wholeRefusedRangeFetchedInWindows_makesWindowedModeSticky() throws Exception {
+        newFetcher("auto");
+        intoWindowedMode(p(1), p(2));
+        chainsyncAgent.receiveResponse(header(2));
+        sent();
+        blockfetchAgent.receiveResponse(new StartBatch());
+        blockfetchAgent.receiveResponse(new BatchDone());
+
+        fetcher.fetch(p(2), p(4));
+        assertThat(sent()).doesNotContain(range(p(2), p(4)));
+    }
+
     private void handshakeOk() throws Exception {
         Field f = com.bloxbean.cardano.yaci.core.protocol.Agent.class.getDeclaredField("agentListeners");
         f.setAccessible(true);

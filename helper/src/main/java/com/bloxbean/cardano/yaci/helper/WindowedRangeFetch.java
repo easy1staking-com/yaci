@@ -17,7 +17,9 @@ import java.util.Objects;
  * <p>
  * The class holds the decisions only. The caller wires it to the ChainSync and BlockFetch agents through {@link Port}
  * and receives the range-level events through {@link Sink}: one batchStarted, then one batchDone after the last
- * window, or one noBlockFound if the range cannot be fetched.
+ * window, or one noBlockFound if the range cannot be fetched. A range can end early with batchDone, after a WARN log:
+ * when {@code to} is not on the node's chain or is beyond its tip, or when a rollback happens while headers are read.
+ * {@link #reachedTo()} tells which.
  * <p>
  * All methods are called on the connection's event loop, except {@link #start} which the caller invokes while no
  * request of this fetch is in flight.
@@ -59,6 +61,7 @@ class WindowedRangeFetch {
     /** The last header point appended, or the point ChainSync intersected at. */
     private Point lastHeader;
     private boolean headersDone;
+    private boolean reachedTo;
     private boolean headerRequested;
     private boolean intersecting;
 
@@ -81,6 +84,14 @@ class WindowedRangeFetch {
 
     boolean isActive() {
         return active;
+    }
+
+    /**
+     * True if the last fetch read the header of {@code to}. False if it ended early: {@code to} was rolled back or
+     * beyond the node's tip, or a rollback cut the range. The caller then got batchDone after fewer blocks.
+     */
+    boolean reachedTo() {
+        return reachedTo;
     }
 
     /** Header points held in memory (for tests). */
@@ -107,6 +118,7 @@ class WindowedRangeFetch {
         this.consecutiveNoBlocks = noBlocksSoFar;
         this.refusedFirst = null;
         this.refusedLast = null;
+        this.reachedTo = false;
         resume();
     }
 
@@ -124,16 +136,20 @@ class WindowedRangeFetch {
     }
 
     void onIntersectFound() {
-        if (!active || !intersecting)
+        if (!active)
             return;
+        // Also when not asked for: the ChainSync agent re-intersects by itself after some rollbacks. Either way the
+        // outstanding request is answered and header reading continues.
         intersecting = false;
+        headerRequested = false;
         requestMoreHeaders();
     }
 
     void onIntersectNotFound() {
-        if (!active || !intersecting)
+        if (!active)
             return;
         intersecting = false;
+        headerRequested = false;
         if (lastDelivered == null) {
             log.warn("Windowed range fetch: the node does not have {}", from);
             fail(from, to);
@@ -157,8 +173,10 @@ class WindowedRangeFetch {
         } else {
             headers.add(point);
             lastHeader = point;
-            if (Objects.equals(point.getHash(), to.getHash()))
+            if (Objects.equals(point.getHash(), to.getHash())) {
                 headersDone = true;
+                reachedTo = true;
+            }
         }
 
         dispatch();

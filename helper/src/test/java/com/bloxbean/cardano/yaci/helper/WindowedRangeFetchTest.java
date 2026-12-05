@@ -335,4 +335,17 @@ class WindowedRangeFetchTest {
         node.run();
         assertExactRange(node, 0, 9_000);
     }
+
+    @Test
+    void unrequestedIntersectFound_answersTheOutstandingRequest_andReadingContinues() {
+        FakeNode node = node(60, 1000, 10, 1);
+        node.fetch.start(node.chain.get(0), node.chain.get(40), 0);
+        while (node.cursor < 5)
+            node.chainSyncInbox.poll().run();
+        node.chainSyncInbox.clear(); // the RequestNext was answered by IntersectFound instead
+        node.fetch.onIntersectFound();
+        node.run();
+
+        assertExactRange(node, 0, 40);
+    }
 }

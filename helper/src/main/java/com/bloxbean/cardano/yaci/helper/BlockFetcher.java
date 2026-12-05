@@ -88,7 +88,10 @@ public class BlockFetcher implements Fetcher<Block> {
     private Point probeFrom;
     private Point probeTo;
     private boolean switchedFromProbe;
-    /** True once windowed mode worked on this connection after a refused range: later fetches skip the probe. */
+    /**
+     * True once this instance fetched a whole refused range in windows (so the node limits range size): later fetches
+     * skip the single RequestRange. Not set when the windowed fetch ended early, as after a genuine NoBlocks.
+     */
     private volatile boolean windowedSticky;
     /** A FindIntersect to send when ChainSync next has agency. */
     private Point pendingIntersect;
@@ -193,7 +196,10 @@ public class BlockFetcher implements Fetcher<Block> {
             probeActive = false;
             switchedFromProbe = false;
             blockfetchAgent.resetPoints(null, null);
-            windowedFetch.start(from, to, 0);
+            // Caller thread: hold the ChainSync monitor, as its callbacks do, while the fetch state is set up
+            synchronized (chainsyncAgent) {
+                windowedFetch.start(from, to, 0);
+            }
             return;
         }
 
@@ -397,9 +403,6 @@ public class BlockFetcher implements Fetcher<Block> {
         }
 
         private void onHeader(Point point) {
-            // Keep the agent's current point moving, so it never stays null (it is read on each RollForward)
-            if (lastHeaderRead != null)
-                chainsyncAgent.confirmBlock(lastHeaderRead);
             lastHeaderRead = point;
             windowedFetch.onHeader(point);
         }
@@ -410,12 +413,21 @@ public class BlockFetcher implements Fetcher<Block> {
             windowedFetch.onRollback(toPoint);
         }
 
+        /** Runs after the agent handled a message, inside its monitor (Agent.receiveResponse). */
         @Override
         public void onStateUpdate(State oldState, State newState) {
+            // The agent sets its requested point after the listeners run: confirm the header now, so the agent's
+            // current point equals the last header read. Then a RollBackward to that header is the plain "same
+            // point" case and the agent keeps its intersection.
+            if (lastHeaderRead != null) {
+                chainsyncAgent.confirmBlock(lastHeaderRead);
+                lastHeaderRead = null;
+            }
+
             if (oldState == ChainSyncState.CanAwait && newState == ChainSyncState.MustReply)
                 windowedFetch.onAwaitReply();
 
-            if (newState.hasAgency() && pendingIntersect != null) {
+            if (chainsyncAgent.hasAgency() && pendingIntersect != null) {
                 Point point = pendingIntersect;
                 pendingIntersect = null;
                 chainsyncAgent.reset(point);
@@ -428,12 +440,17 @@ public class BlockFetcher implements Fetcher<Block> {
     private class AgentPort implements WindowedRangeFetch.Port {
         @Override
         public void findIntersect(Point point) {
-            if (chainsyncAgent.hasAgency()) {
-                pendingIntersect = null;
-                chainsyncAgent.reset(point);
-                chainsyncAgent.sendNextMessage();
-            } else {
-                pendingIntersect = point; // sent when the outstanding ChainSync answer arrives
+            // Same monitor as Agent.receiveResponse, so the check and the hand-off to onStateUpdate cannot interleave
+            synchronized (chainsyncAgent) {
+                if (chainsyncAgent.hasAgency()) {
+                    pendingIntersect = null;
+                    chainsyncAgent.reset(point);
+                    chainsyncAgent.sendNextMessage();
+                } else {
+                    // ChainSync waits for the node's answer (after AwaitReply, until the next block): send it then
+                    log.info("ChainSync is waiting for the node; FindIntersect({}) will follow its answer", point);
+                    pendingIntersect = point;
+                }
             }
         }
 
@@ -453,13 +470,13 @@ public class BlockFetcher implements Fetcher<Block> {
     private class ListenerSink implements WindowedRangeFetch.Sink {
         @Override
         public void batchStarted() {
-            if (switchedFromProbe)
-                windowedSticky = true;
             listeners().forEach(BlockfetchAgentListener::batchStarted);
         }
 
         @Override
         public void batchDone() {
+            if (switchedFromProbe && windowedFetch.reachedTo())
+                windowedSticky = true;
             listeners().forEach(BlockfetchAgentListener::batchDone);
             listeners().forEach(BlockfetchAgentListener::readyForNextBatch);
         }
