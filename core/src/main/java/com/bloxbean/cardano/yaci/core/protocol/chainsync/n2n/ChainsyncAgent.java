@@ -248,6 +248,8 @@ public class ChainsyncAgent extends Agent<ChainSyncAgentListener> {
         this.currenState = Idle;
         this.counter = 0;
         this.requestedPoint = null;
+        // A new connection has no intersection yet: find it again from currentPoint (or knownPoints), bloxbean/yaci#265
+        this.intersact = null;
     }
 
     public void reset(Point point) {
