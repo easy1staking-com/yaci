@@ -27,6 +27,12 @@ import static com.bloxbean.cardano.yaci.core.protocol.blockfetch.BlockfetchState
 public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     private Point from;
     private Point to;
+    /**
+     * A range asked for (via {@link #resetPoints(Point, Point)}) while another range was still being served.
+     * It is sent as soon as the current range ends (BatchDone or NoBlocks), so it is never lost.
+     */
+    private Point pendingFrom;
+    private Point pendingTo;
     private boolean shutDown;
     private final long startTime;
     private long counter;
@@ -78,6 +84,7 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
 
             log.warn("NoBlocks : {} to {}", from, to);
             onNoBlocks(from, to);
+            sendPendingRange();
         } else if (message instanceof MsgBlock) {
             if (log.isDebugEnabled())
                 log.debug("Msg block");
@@ -171,6 +178,25 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
         }
 
         getAgentListeners().stream().forEach(blockfetchAgentListener -> blockfetchAgentListener.readyForNextBatch());
+
+        sendPendingRange();
+    }
+
+    /**
+     * If a range was asked for while the previous one was still being served, make it current and send it.
+     * A listener may already have sent a new request; then the agent has no agency and nothing more is sent.
+     */
+    private synchronized void sendPendingRange() {
+        if (pendingFrom == null || pendingTo == null)
+            return;
+        if (currenState != Idle)
+            return;
+
+        this.from = pendingFrom;
+        this.to = pendingTo;
+        this.pendingFrom = null;
+        this.pendingTo = null;
+        sendNextMessage();
     }
 
     @Override
@@ -186,10 +212,25 @@ public class BlockfetchAgent extends Agent<BlockfetchAgentListener> {
     @Override
     public void reset() {
         this.currenState = Idle;
+        // A waiting range belonged to the old connection. After a reconnect, ChainSync finds the intersection again
+        // and asks for the next block itself.
+        this.pendingFrom = null;
+        this.pendingTo = null;
     }
 
-    public void resetPoints(Point from, Point to) {
-        this.from = from;
-        this.to = to;
+    /**
+     * Set the next range to fetch. If a range is still being served, the new one is kept and sent when the current
+     * one ends, because the end message (BatchDone or NoBlocks) may arrive after this call (bloxbean/yaci#264).
+     */
+    public synchronized void resetPoints(Point from, Point to) {
+        if (currenState == Idle || currenState == BlockfetchState.Done) {
+            this.from = from;
+            this.to = to;
+            this.pendingFrom = null;
+            this.pendingTo = null;
+        } else {
+            this.pendingFrom = from;
+            this.pendingTo = to;
+        }
     }
 }
